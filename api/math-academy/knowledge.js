@@ -84,12 +84,22 @@ async function maRequest(base, path, { method = "GET", body, headers = {}, keyOv
 function keyDiagnostics() {
   const key = process.env.MA_PUBLIC_API_KEY || "";
   // Trailing whitespace/quotes are classic env-var paste bugs.
-  const trimmed = key.trim().replace(/^["']|["']$/g, "");
+  const trimmed = key.trim().replace(/^["']|["']$/g, "").trim();
   return {
     configured: Boolean(key),
     length: key.length,
     validBeta9Format: /^[a-z0-9]{34}$/.test(key),
     hasWhitespaceOrQuotes: key !== trimmed,
+    // Distinguishes "paste bug around a valid 34-char key" from
+    // "key is genuinely a different format than beta9 documents".
+    trimmedLength: trimmed.length,
+    trimmedValidBeta9Format: /^[a-z0-9]{34}$/.test(trimmed),
+    trimmedCharClasses: {
+      lowercase: /[a-z]/.test(trimmed),
+      digits: /[0-9]/.test(trimmed),
+      uppercase: /[A-Z]/.test(trimmed),
+      other: /[^a-zA-Z0-9]/.test(trimmed),
+    },
   };
 }
 

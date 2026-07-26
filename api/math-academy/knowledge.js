@@ -54,8 +54,8 @@ const MA_BASE_URL_BETA5 = "https://mathacademy.com/api/beta5";
 const MA_BASE_URL_BETA9 =
   process.env.MA_KNOWLEDGE_API_BASE || "https://mathacademy.com/api/beta9";
 
-async function maRequest(base, path, { method = "GET", body, headers = {} } = {}) {
-  const publicKey = process.env.MA_PUBLIC_API_KEY;
+async function maRequest(base, path, { method = "GET", body, headers = {}, keyOverride } = {}) {
+  const publicKey = keyOverride ?? process.env.MA_PUBLIC_API_KEY;
   if (!publicKey) throw new Error("MA_PUBLIC_API_KEY env var not configured");
   const res = await fetch(`${base}${path}`, {
     method,
@@ -78,6 +78,51 @@ async function maRequest(base, path, { method = "GET", body, headers = {} } = {}
   return res.json();
 }
 
+// Never log or return the key itself — shape only. Beta 9 docs
+// specify base-36, 34 chars (a-z0-9); a mismatch suggests we need a
+// newly issued Beta 9 key rather than a scope flip.
+function keyDiagnostics() {
+  const key = process.env.MA_PUBLIC_API_KEY || "";
+  // Trailing whitespace/quotes are classic env-var paste bugs.
+  const trimmed = key.trim().replace(/^["']|["']$/g, "");
+  return {
+    configured: Boolean(key),
+    length: key.length,
+    validBeta9Format: /^[a-z0-9]{34}$/.test(key),
+    hasWhitespaceOrQuotes: key !== trimmed,
+  };
+}
+
+// Debug-only comparison: same endpoint with the real key vs an
+// intentionally invalid one. Different responses ⇒ Beta 9 recognizes
+// the real key but denies its scope; identical ⇒ inconclusive
+// (auth failures may be normalized). Records status/body/ms only.
+async function compareKeys(path) {
+  async function probe(keyOverride) {
+    const started = Date.now();
+    try {
+      await maRequest(MA_BASE_URL_BETA9, path, { keyOverride });
+      return { status: 200, ms: Date.now() - started };
+    } catch (err) {
+      return {
+        status: err.status || "ERR",
+        body: String(err.message).slice(-160),
+        ms: Date.now() - started,
+      };
+    }
+  }
+  return {
+    realKey: await probe(undefined),
+    invalidKey: await probe("x".repeat(34)),
+  };
+}
+
+// 401s are deterministic — retrying just hammers MA on every
+// dashboard poll. Cache the auth failure briefly; debug requests
+// bypass the cache so troubleshooting always hits live.
+const AUTH_FAILURE_TTL_MS = 10 * 60 * 1000;
+let authFailureAt = 0;
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -87,6 +132,16 @@ export default async function handler(req, res) {
   const studentId = req.query.student;
   if (!studentId) {
     return res.status(400).json({ error: "missing ?student=<id>" });
+  }
+  const debug = req.query.debug === "1";
+
+  // Negative cache: a recent 401 means every call will 401 until MA
+  // changes something — answer immediately instead of re-hitting MA.
+  if (!debug && authFailureAt && Date.now() - authFailureAt < AUTH_FAILURE_TTL_MS) {
+    return res.status(502).json({
+      error: "KNOWLEDGE_PROFILE_UNAVAILABLE",
+      retryable: true,
+    });
   }
 
   try {
@@ -141,7 +196,35 @@ export default async function handler(req, res) {
     };
 
     // Step 2: the knowledge profile itself.
-    const knowledgeResp = await fetchKnowledge(maId, course.id);
+    let knowledgeResp;
+    try {
+      knowledgeResp = await fetchKnowledge(maId, course.id);
+      authFailureAt = 0; // success clears the negative cache
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        authFailureAt = Date.now();
+        // One structured event per failure window, not per poll.
+        console.error(
+          JSON.stringify({
+            event: "ma_knowledge_auth_failure",
+            status: err.status,
+            at: new Date().toISOString(),
+            key: keyDiagnostics(),
+          })
+        );
+      }
+      if (debug) {
+        err.debugExtras = {
+          keyDiagnostics: keyDiagnostics(),
+          keyComparison: await compareKeys(
+            (process.env.MA_KNOWLEDGE_ROUTE || DEFAULT_ROUTE)
+              .replace("{id}", encodeURIComponent(maId))
+              .replace("{courseId}", encodeURIComponent(course.id))
+          ),
+        };
+      }
+      throw err;
+    }
 
     const raw =
       knowledgeResp?.knowledge ??
@@ -170,7 +253,9 @@ export default async function handler(req, res) {
     return res.status(err.code === "UNCONFIGURED" ? 503 : 502).json({
       error: "KNOWLEDGE_PROFILE_UNAVAILABLE",
       retryable: err.code !== "UNCONFIGURED",
-      ...(req.query.debug === "1" ? { details: err.message } : {}),
+      ...(req.query.debug === "1"
+        ? { details: err.message, ...(err.debugExtras || {}) }
+        : {}),
     });
   }
 }

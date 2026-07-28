@@ -127,11 +127,24 @@ async function compareKeys(path) {
   };
 }
 
-// 401s are deterministic — retrying just hammers MA on every
-// dashboard poll. Cache the auth failure briefly; debug requests
-// bypass the cache so troubleshooting always hits live.
+// Per MA support (Jason, 2026-07-27): Beta 9 returns 401 for a
+// student whose LICENSE IS CANCELED — it is a per-student condition,
+// not a key/account problem. So the negative cache is keyed per
+// student, and a 401 becomes an honest 200 `_licenseInactive`
+// response rather than an error. Debug requests bypass the cache.
 const AUTH_FAILURE_TTL_MS = 10 * 60 * 1000;
-let authFailureAt = 0;
+const licenseFailures = new Map(); // vpa studentId → timestamp
+
+function licenseInactivePayload(studentId, course = null) {
+  return {
+    studentId,
+    asOf: null,
+    course,
+    topics: [],
+    summary: emptySummary(),
+    _licenseInactive: true,
+  };
+}
 
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -145,13 +158,12 @@ export default async function handler(req, res) {
   }
   const debug = req.query.debug === "1";
 
-  // Negative cache: a recent 401 means every call will 401 until MA
-  // changes something — answer immediately instead of re-hitting MA.
-  if (!debug && authFailureAt && Date.now() - authFailureAt < AUTH_FAILURE_TTL_MS) {
-    return res.status(502).json({
-      error: "KNOWLEDGE_PROFILE_UNAVAILABLE",
-      retryable: true,
-    });
+  // Negative cache (per student): a canceled license is deterministic
+  // for ~the TTL — answer immediately instead of re-hitting MA on
+  // every dashboard poll.
+  const lastFail = licenseFailures.get(studentId);
+  if (!debug && lastFail && Date.now() - lastFail < AUTH_FAILURE_TTL_MS) {
+    return res.status(200).json(licenseInactivePayload(studentId));
   }
 
   try {
@@ -209,19 +221,23 @@ export default async function handler(req, res) {
     let knowledgeResp;
     try {
       knowledgeResp = await fetchKnowledge(maId, course.id);
-      authFailureAt = 0; // success clears the negative cache
+      licenseFailures.delete(studentId); // success clears the cache
     } catch (err) {
-      if (err.status === 401 || err.status === 403) {
-        authFailureAt = Date.now();
-        // One structured event per failure window, not per poll.
+      if (err.status === 401) {
+        // Canceled/inactive license for THIS student (per MA
+        // support). Honest empty payload, not an error.
+        licenseFailures.set(studentId, Date.now());
         console.error(
           JSON.stringify({
-            event: "ma_knowledge_auth_failure",
-            status: err.status,
+            event: "ma_knowledge_license_inactive",
+            studentId,
             at: new Date().toISOString(),
-            key: keyDiagnostics(),
           })
         );
+        return res.status(200).json({
+          ...licenseInactivePayload(studentId, course),
+          ...(debug ? { details: err.message } : {}),
+        });
       }
       if (debug) {
         err.debugExtras = {

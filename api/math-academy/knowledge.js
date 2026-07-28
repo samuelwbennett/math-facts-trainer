@@ -262,19 +262,24 @@ export default async function handler(req, res) {
 
     const raw =
       knowledgeResp?.knowledge ??
-      knowledgeResp?.course ??
       knowledgeResp?.student?.knowledge ??
       knowledgeResp;
     const topics = flattenHierarchy(raw).map(normalizeTopic);
+
+    // The knowledge payload lists ALL courses (current + foundational);
+    // enrich the current-course aggregates from its matching entry.
+    const currentEntry = Array.isArray(raw?.courses)
+      ? raw.courses.find((c) => String(c?.id) === course.id)
+      : null;
 
     return res.status(200).json({
       studentId,
       asOf: raw?.asOf || raw?.timestamp || new Date().toISOString(),
       course: {
         ...course,
-        // Prefer the knowledge payload's own aggregates when present.
-        percentComplete: toPct(raw?.completion) ?? course.percentComplete,
-        stability: toPct(raw?.stability),
+        percentComplete:
+          toPct(currentEntry?.completion) ?? course.percentComplete,
+        stability: toPct(currentEntry?.stability),
       },
       topics,
       summary: summarize(topics),
@@ -326,6 +331,12 @@ async function fetchKnowledge(maId, courseId) {
 // missing level (topics directly on units, or a flat topics array)
 // still works. Each topic row carries its unit for dashboard
 // grouping and its module for finer context.
+// Real Beta 9 shape (verified against a live student 2026-07-28):
+//   { result: true, courses: [ { id, name, completion, stability,
+//       units: [ { id, name, stability, modules: [ { id, name,
+//         stability, topics: [ { id, name, stability } ] } ] } ] } ] }
+// Multiple courses appear — the current course plus foundational
+// courses beneath it — so every topic row keeps its course context.
 function flattenHierarchy(raw) {
   if (!raw || typeof raw !== "object") return [];
 
@@ -334,28 +345,36 @@ function flattenHierarchy(raw) {
   if (Array.isArray(raw.topics)) return raw.topics;
   if (Array.isArray(raw.items)) return raw.items;
 
-  const units = Array.isArray(raw.units) ? raw.units : [];
+  const courseList = Array.isArray(raw.courses) ? raw.courses : [raw];
   const out = [];
-  for (const unit of units) {
-    const unitCtx = {
-      unitId: unit?.id != null ? String(unit.id) : null,
-      unitName: unit?.name ?? unit?.unitName ?? null,
+  for (const c of courseList) {
+    const courseCtx = {
+      courseId: c?.id != null ? String(c.id) : null,
+      courseName: c?.name ?? null,
     };
-    const modules = Array.isArray(unit?.modules) ? unit.modules : [];
-    for (const mod of modules) {
-      const topics = Array.isArray(mod?.topics) ? mod.topics : [];
-      for (const t of topics) {
-        out.push({
-          ...t,
-          ...unitCtx,
-          moduleId: mod?.id != null ? String(mod.id) : null,
-          moduleName: mod?.name ?? null,
-        });
+    const units = Array.isArray(c?.units) ? c.units : [];
+    for (const unit of units) {
+      const unitCtx = {
+        ...courseCtx,
+        unitId: unit?.id != null ? String(unit.id) : null,
+        unitName: unit?.name ?? unit?.unitName ?? null,
+      };
+      const modules = Array.isArray(unit?.modules) ? unit.modules : [];
+      for (const mod of modules) {
+        const topics = Array.isArray(mod?.topics) ? mod.topics : [];
+        for (const t of topics) {
+          out.push({
+            ...t,
+            ...unitCtx,
+            moduleId: mod?.id != null ? String(mod.id) : null,
+            moduleName: mod?.name ?? null,
+          });
+        }
       }
-    }
-    // Topics directly on the unit (no module level).
-    if (Array.isArray(unit?.topics)) {
-      for (const t of unit.topics) out.push({ ...t, ...unitCtx });
+      // Topics directly on the unit (no module level).
+      if (Array.isArray(unit?.topics)) {
+        for (const t of unit.topics) out.push({ ...t, ...unitCtx });
+      }
     }
   }
   return out;
@@ -372,6 +391,7 @@ const KNOWN_STATES = ["mastered", "learning", "review", "not_started"];
 const RECOGNIZED_KEYS = new Set([
   "id", "topicId", "name", "topicName", "topic",
   "unit", "unitName", "unitId", "module", "moduleId", "moduleName",
+  "courseId", "courseName",
   "completion", "stability",
   "mastery", "knowledgeLevel", "score", "progress", "strength", "proficiency",
   "state", "status",
@@ -379,11 +399,13 @@ const RECOGNIZED_KEYS = new Set([
 ]);
 
 function normalizeTopic(t) {
-  // Beta 9 documents `completion` (0..1); older guesses kept as
-  // fallbacks so the adapter tolerates drift.
+  // In the live Beta 9 payload, topics carry `stability` (0..1
+  // long-term retention) and no per-topic completion. Stability IS
+  // the per-topic knowledge measure, so it drives the bar when
+  // completion is absent. `completion` still wins if MA adds it.
   const rawMastery =
     t.completion ?? t.mastery ?? t.knowledgeLevel ?? t.score ?? t.progress ??
-    t.strength ?? null;
+    t.strength ?? t.stability ?? null;
   const mastery = toPct(rawMastery);
   const providerState = t.state ?? t.status ?? null;
 
@@ -395,6 +417,8 @@ function normalizeTopic(t) {
   return {
     id: String(t.id ?? t.topicId ?? ""),
     name: String(t.name ?? t.topicName ?? t.topic ?? ""),
+    courseId: t.courseId ?? null,
+    courseName: t.courseName ?? null,
     unitId: t.unitId != null ? String(t.unitId) : null,
     unitName: t.unitName ?? t.unit ?? null,
     moduleId: t.moduleId ?? null,

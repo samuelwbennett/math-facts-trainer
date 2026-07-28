@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Jackson L. — Knowledge Graph</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
 <style>
   :root {
     --bg:#f5f5f7; --surface:#fff; --border:#e5e5ea; --text:#1d1d1f;
@@ -13,18 +14,38 @@
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.5}
-  .wrap{max-width:900px;margin:0 auto;padding:36px 20px 80px}
-  h1{font-size:24px;letter-spacing:-0.02em;margin:0}
-  .sub{color:var(--muted);font-size:13px;margin:4px 0 24px}
-  .summary{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:24px}
+  .wrap{max-width:1200px;margin:0 auto;padding:28px 20px 60px}
+  h1{font-size:22px;letter-spacing:-0.02em;margin:0}
+  .sub{color:var(--muted);font-size:13px;margin:4px 0 14px}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
   .chip{background:var(--surface);border:1px solid var(--border);border-radius:999px;
-        padding:5px 14px;font-size:13px;color:var(--muted)}
+        padding:4px 13px;font-size:12.5px;color:var(--muted)}
   .chip strong{color:var(--text)}
+  .toggle{margin-left:auto;display:flex;border:1px solid var(--border);border-radius:999px;
+          overflow:hidden;background:var(--surface)}
+  .toggle button{border:none;background:none;padding:6px 16px;font-size:13px;cursor:pointer;
+                 font-family:var(--font);color:var(--muted)}
+  .toggle button.active{background:var(--text);color:#fff}
+  #graphCard{background:var(--surface);border:1px solid var(--border);border-radius:16px;
+             box-shadow:0 1px 2px rgba(0,0,0,0.04);overflow:hidden;position:relative}
+  #graph{display:block;width:100%;height:72vh;min-height:480px;cursor:grab}
+  #graph:active{cursor:grabbing}
+  .legend{position:absolute;bottom:12px;left:14px;background:rgba(255,255,255,0.92);
+          border:1px solid var(--border);border-radius:10px;padding:8px 12px;font-size:11.5px;
+          color:var(--muted);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .sw{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+  .hint{position:absolute;top:12px;right:14px;background:rgba(255,255,255,0.92);
+        border:1px solid var(--border);border-radius:10px;padding:6px 11px;font-size:11.5px;color:var(--subtle)}
+  #tip{position:fixed;pointer-events:none;background:#1d1d1f;color:#fff;border-radius:8px;
+       padding:7px 11px;font-size:12px;max-width:280px;opacity:0;transition:opacity 120ms;z-index:10}
+  #tip .t2{color:#a1a1a6;font-size:11px}
+  /* list view */
   .course{background:var(--surface);border:1px solid var(--border);border-radius:16px;
           padding:20px 22px;margin-bottom:16px;box-shadow:0 1px 2px rgba(0,0,0,0.04)}
   .course-head{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;cursor:pointer}
   .course-name{font-size:16px;font-weight:600}
   .course-meta{font-size:12.5px;color:var(--muted)}
+  .course.closed .course-body{display:none}
   .unit{margin-top:16px}
   .unit-title{font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;
               color:var(--subtle);margin-bottom:8px}
@@ -34,15 +55,12 @@
   .track{height:8px;border-radius:4px;background:var(--track);overflow:hidden}
   .fill{display:block;height:100%;border-radius:4px;background:var(--blue)}
   .pct{font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
-  .state{font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;text-align:center;
-         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .state{font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;text-align:center;white-space:nowrap}
   .s-mastered{background:var(--green-soft);color:var(--green-ink)}
   .s-learning{background:var(--blue-soft);color:var(--blue-ink)}
   .s-not_started{background:#fafafa;color:var(--subtle);border:1px solid var(--border)}
-  .note{font-size:12px;color:var(--subtle);margin-top:28px}
-  .err{background:var(--surface);border:1px solid var(--border);border-radius:16px;
-       padding:24px;color:var(--muted)}
-  .loading{color:var(--muted);padding:24px 0}
+  .note{font-size:12px;color:var(--subtle);margin-top:18px}
+  .loading,.err{color:var(--muted);padding:24px}
   @media (max-width:640px){.row{grid-template-columns:minmax(110px,1fr) 1fr 40px}.state{display:none}}
 </style>
 </head>
@@ -50,14 +68,32 @@
 <div class="wrap">
   <h1>Jackson L. — Knowledge Graph</h1>
   <div class="sub" id="sub">Math Academy · live knowledge profile</div>
-  <div class="summary" id="summary"></div>
-  <div id="content"><div class="loading">Loading live knowledge profile…</div></div>
-  <div class="note">Bars show long-term retention strength (Math Academy "stability") per topic.
-    Data is fetched live from the Math Academy Beta 9 partner API each time this page loads.</div>
+  <div class="bar">
+    <span id="chips"></span>
+    <span class="toggle">
+      <button id="btnGraph" class="active">Graph</button>
+      <button id="btnList">List</button>
+    </span>
+  </div>
+  <div id="graphCard">
+    <svg id="graph"></svg>
+    <div class="legend">
+      <span><span class="sw" style="background:#0a4d9e"></span>strong retention</span>
+      <span><span class="sw" style="background:#7db9f7"></span>fading</span>
+      <span><span class="sw" style="background:#e8e8ed;border:1px solid #d2d2d7"></span>not started</span>
+      <span><span class="sw" style="background:#fff;border:2px solid #1d1d1f"></span>unit</span>
+    </div>
+    <div class="hint">scroll to zoom · drag to pan · hover a dot for the topic</div>
+  </div>
+  <div id="list" style="display:none"></div>
+  <div class="note">Each dot is one topic, colored by Jackson's long-term retention (Math Academy "stability").
+    Connections show the curriculum structure (course → unit → module → topic); Math Academy's
+    prerequisite links between topics aren't exposed by the partner API yet. Data loads live on each visit.</div>
 </div>
+<div id="tip"></div>
 <script>
 (async function () {
-  const content = document.getElementById("content");
+  const graphCard = document.getElementById("graphCard");
   try {
     const res = await fetch("/api/math-academy/knowledge?student=jackson-test&debug=1&maId=35094&t=" + Date.now());
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -69,14 +105,99 @@
       "Math Academy · current course: " + (data.course?.name || "—") +
       (Number.isFinite(data.course?.percentComplete) ? " (" + data.course.percentComplete + "% complete)" : "") +
       " · updated " + new Date(data.asOf || Date.now()).toLocaleString();
-
     const s = data.summary || {};
-    document.getElementById("summary").innerHTML = [
+    document.getElementById("chips").innerHTML = [
       ["Mastered", s.mastered], ["Learning", s.learning],
-      ["Not started", s.notStarted], ["Total topics", s.total],
-    ].map(([l, v]) => '<span class="chip"><strong>' + (v ?? 0) + "</strong> " + l + "</span>").join("");
+      ["Not started", s.notStarted], ["Topics", s.total],
+    ].map(([l, v]) => '<span class="chip"><strong>' + (v ?? 0) + "</strong> " + l + "</span>").join(" ");
 
-    // Group course → unit, preserving API order.
+    // ---------- build node/link structure ----------
+    const nodes = [], links = [], seen = new Map();
+    function structural(id, name, kind) {
+      if (!seen.has(id)) { const n = { id, name, kind }; seen.set(id, n); nodes.push(n); }
+      return seen.get(id);
+    }
+    for (const t of topics) {
+      const cId = "c:" + t.courseName, uId = cId + "|u:" + t.unitName,
+            mId = uId + "|m:" + (t.moduleName || "•");
+      structural(cId, t.courseName, "course");
+      if (!seen.has(uId)) links.push({ source: cId, target: uId });
+      structural(uId, t.unitName, "unit");
+      if (!seen.has(mId)) links.push({ source: uId, target: mId });
+      structural(mId, t.moduleName || t.unitName, "module");
+      const node = { id: "t:" + t.id + ":" + mId, name: t.name, kind: "topic",
+        stability: t.stability, state: t.state, course: t.courseName,
+        unit: t.unitName, module: t.moduleName };
+      nodes.push(node);
+      links.push({ source: mId, target: node.id });
+    }
+
+    // Sequential single-hue scale for retention; gray for untouched.
+    const color = (d) => {
+      if (d.kind !== "topic") return "#ffffff";
+      if (d.stability == null || d.stability === 0) return "#e8e8ed";
+      return d3.interpolateRgb("#bcd9fb", "#0a4d9e")(d.stability / 100);
+    };
+    const r = (d) => d.kind === "course" ? 16 : d.kind === "unit" ? 9 : d.kind === "module" ? 5.5 : 4;
+
+    const svg = d3.select("#graph");
+    const W = graphCard.clientWidth, H = Math.max(480, window.innerHeight * 0.72);
+    svg.attr("viewBox", [0, 0, W, H]);
+    const g = svg.append("g");
+    svg.call(d3.zoom().scaleExtent([0.25, 6]).on("zoom", (ev) => g.attr("transform", ev.transform)));
+
+    const sim = d3.forceSimulation(nodes)
+      .force("link", d3.forceLink(links).id((d) => d.id)
+        .distance((l) => l.target.kind === "topic" ? 14 : l.target.kind === "module" ? 30 : 70)
+        .strength(0.9))
+      .force("charge", d3.forceManyBody().strength((d) => d.kind === "topic" ? -14 : -120))
+      .force("collide", d3.forceCollide().radius((d) => r(d) + 1.5))
+      .force("center", d3.forceCenter(W / 2, H / 2))
+      .force("x", d3.forceX(W / 2).strength(0.04))
+      .force("y", d3.forceY(H / 2).strength(0.06));
+
+    const link = g.append("g").attr("stroke", "#d8d8de").attr("stroke-opacity", 0.7)
+      .selectAll("line").data(links).join("line").attr("stroke-width", 0.8);
+
+    const node = g.append("g").selectAll("circle").data(nodes).join("circle")
+      .attr("r", r).attr("fill", color)
+      .attr("stroke", (d) => d.kind === "topic" ? "#ffffff" : "#1d1d1f")
+      .attr("stroke-width", (d) => d.kind === "topic" ? 0.6 : d.kind === "course" ? 2 : 1.4);
+
+    const label = g.append("g").selectAll("text")
+      .data(nodes.filter((d) => d.kind === "course" || d.kind === "unit")).join("text")
+      .text((d) => d.name)
+      .attr("font-size", (d) => d.kind === "course" ? 13 : 9.5)
+      .attr("font-weight", (d) => d.kind === "course" ? 700 : 500)
+      .attr("font-family", "var(--font)").attr("fill", "#1d1d1f")
+      .attr("stroke", "#f5f5f7").attr("stroke-width", 3).attr("paint-order", "stroke")
+      .attr("text-anchor", "middle").attr("dy", (d) => -(r(d) + 4));
+
+    const tip = document.getElementById("tip");
+    node.on("mousemove", (ev, d) => {
+      if (d.kind !== "topic") {
+        tip.innerHTML = "<strong>" + d.name + "</strong><div class='t2'>" + d.kind + "</div>";
+      } else {
+        tip.innerHTML = "<strong>" + d.name + "</strong><div class='t2'>" +
+          d.course + " · " + d.unit + (d.module ? " · " + d.module : "") + "</div>" +
+          "<div class='t2'>retention " + (d.stability ?? 0) + "% · " + (d.state || "") + "</div>";
+      }
+      tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - 300) + "px";
+      tip.style.top = (ev.clientY + 12) + "px"; tip.style.opacity = 1;
+    }).on("mouseleave", () => (tip.style.opacity = 0));
+
+    sim.on("tick", () => {
+      link.attr("x1", (d) => d.source.x).attr("y1", (d) => d.source.y)
+          .attr("x2", (d) => d.target.x).attr("y2", (d) => d.target.y);
+      node.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
+      label.attr("x", (d) => d.x).attr("y", (d) => d.y);
+    });
+
+    // ---------- list view ----------
+    const esc = (x) => String(x).replace(/[&<>"]/g, (ch) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+    const stateLabel = { mastered: "Mastered", learning: "Learning",
+      review: "Review", not_started: "Not started" };
     const courses = new Map();
     for (const t of topics) {
       const c = t.courseName || "Course";
@@ -86,42 +207,40 @@
       if (!units.has(u)) units.set(u, []);
       units.get(u).push(t);
     }
-
-    const esc = (x) => String(x).replace(/[&<>"]/g, (ch) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
-    const stateLabel = { mastered: "Mastered", learning: "Learning",
-      review: "Review", not_started: "Not started" };
-
-    let html = "";
+    let lh = "";
     for (const [cname, units] of courses) {
       let n = 0, sum = 0;
       for (const list of units.values()) for (const t of list) { n++; sum += t.mastery ?? 0; }
-      const avg = n ? Math.round(sum / n) : 0;
-      html += '<div class="course"><div class="course-head" onclick="this.parentElement.classList.toggle(\'closed\')">' +
+      lh += '<div class="course"><div class="course-head" onclick="this.parentElement.classList.toggle(\'closed\')">' +
         '<span class="course-name">' + esc(cname) + "</span>" +
-        '<span class="course-meta">' + n + " topics · avg retention " + avg + "%</span></div><div class=\"course-body\">";
+        '<span class="course-meta">' + n + " topics · avg retention " + (n ? Math.round(sum / n) : 0) + "%</span></div><div class=\"course-body\">";
       for (const [uname, list] of units) {
-        html += '<div class="unit"><div class="unit-title">' + esc(uname) + "</div>";
+        lh += '<div class="unit"><div class="unit-title">' + esc(uname) + "</div>";
         for (const t of list) {
-          const pct = t.mastery ?? 0;
-          const st = t.state || "not_started";
-          html += '<div class="row" title="' + esc(t.name) + " — " + pct + '%">' +
-            '<span class="tname">' + esc(t.name) + "</span>" +
+          const pct = t.mastery ?? 0, st = t.state || "not_started";
+          lh += '<div class="row"><span class="tname" title="' + esc(t.name) + '">' + esc(t.name) + "</span>" +
             '<span class="track"><span class="fill" style="width:' + pct + '%"></span></span>' +
             '<span class="pct">' + pct + "%</span>" +
             '<span class="state s-' + esc(st) + '">' + (stateLabel[st] || esc(st)) + "</span></div>";
         }
-        html += "</div>";
+        lh += "</div>";
       }
-      html += "</div></div>";
+      lh += "</div></div>";
     }
-    content.innerHTML = html;
+    document.getElementById("list").innerHTML = lh;
+
+    // ---------- toggle ----------
+    const bG = document.getElementById("btnGraph"), bL = document.getElementById("btnList"),
+          list = document.getElementById("list");
+    bG.onclick = () => { bG.classList.add("active"); bL.classList.remove("active");
+      graphCard.style.display = ""; list.style.display = "none"; };
+    bL.onclick = () => { bL.classList.add("active"); bG.classList.remove("active");
+      graphCard.style.display = "none"; list.style.display = ""; };
   } catch (e) {
-    content.innerHTML = '<div class="err">Couldn\'t load the knowledge profile right now (' +
+    graphCard.innerHTML = '<div class="err">Couldn\'t load the knowledge profile (' +
       String(e.message || e) + "). Refresh to retry.</div>";
   }
 })();
 </script>
-<style>.course.closed .course-body{display:none}</style>
 </body>
 </html>

@@ -167,19 +167,27 @@ export default async function handler(req, res) {
   }
 
   try {
-    const supabase = createClient(
-      process.env.SUPABASE_URL,
-      process.env.SUPABASE_SERVICE_ROLE_KEY
-    );
-
-    const { data: link, error } = await supabase
-      .from("student_app_accounts")
-      .select("external_id, learning_apps!inner(slug)")
-      .eq("student_id", studentId)
-      .eq("learning_apps.slug", "math_academy")
-      .eq("enabled", true)
-      .maybeSingle();
-    if (error) throw error;
+    // Debug-only escape hatch: test a Math Academy id directly,
+    // bypassing the Supabase mapping (integration verification when
+    // the VPA-side link row is uncertain).
+    let link;
+    if (debug && req.query.maId) {
+      link = { external_id: String(req.query.maId) };
+    } else {
+      const supabase = createClient(
+        process.env.SUPABASE_URL,
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+      );
+      const { data, error } = await supabase
+        .from("student_app_accounts")
+        .select("external_id, learning_apps!inner(slug)")
+        .eq("student_id", studentId)
+        .eq("learning_apps.slug", "math_academy")
+        .eq("enabled", true)
+        .maybeSingle();
+      if (error) throw error;
+      link = data;
+    }
 
     if (!link?.external_id) {
       return res.status(200).json({

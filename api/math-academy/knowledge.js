@@ -278,6 +278,16 @@ export default async function handler(req, res) {
       },
       topics,
       summary: summarize(topics),
+      // Shape probe for integration: lets us map MA's real field
+      // names without guessing. Truncated; debug-only.
+      ...(debug
+        ? {
+            _debugRaw: {
+              topLevelKeys: Object.keys(knowledgeResp || {}),
+              rawSample: JSON.stringify(knowledgeResp).slice(0, 4000),
+            },
+          }
+        : {}),
     });
   } catch (err) {
     // Full diagnostics server-side; ?debug=1 echoes them for

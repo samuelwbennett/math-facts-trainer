@@ -27,7 +27,12 @@
 
 import { createClient } from "@supabase/supabase-js";
 
-const MA_BASE_URL = "https://mathacademy.com/api/beta5";
+// Beta 9 (2026-08-05, at Math Academy's request — beta5/beta6 being
+// retired, and they asked us to pace our call volume). One windowed
+// activity call per student now covers the whole backfill window;
+// per-day XP is derived by bucketing tasks[].completedLocal. That
+// cuts this job from BACKFILL_DAYS calls per student to ONE.
+const MA_BASE_URL = "https://mathacademy.com/api/beta9";
 const APP_SLUG = "math_academy";
 
 // How many trailing days each run re-syncs. Was effectively 2 (today +
@@ -55,33 +60,42 @@ function denverDateISO(daysAgo = 0) {
   return `${yy}-${mm}-${dd}`;
 }
 
-async function maActivityXp(maId, startDate, endDate) {
+// ONE call per student: the whole window's activity, with the
+// per-task list. Beta 9 takes the date range as query params (the
+// old Start-Date/End-Date headers are no longer read).
+async function maActivityByDay(maId, startDate, endDate) {
   const publicKey = process.env.MA_PUBLIC_API_KEY;
   if (!publicKey) throw new Error("MA_PUBLIC_API_KEY env var not configured");
   const res = await fetch(
-    `${MA_BASE_URL}/students/${encodeURIComponent(maId)}/activity`,
+    `${MA_BASE_URL}/students/${encodeURIComponent(maId)}/activity` +
+      `?startDate=${startDate}&endDate=${endDate}`,
     {
       headers: {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Public-API-Key": publicKey,
-        "Start-Date": startDate,
-        "End-Date": endDate,
       },
     },
   );
-  if (!res.ok) return 0; // tolerate one student's failure
+  if (!res.ok) return new Map(); // tolerate one student's failure
   const json = await res.json();
-  return Number(json?.activity?.totals?.xpAwarded) || 0;
+  const byDay = new Map();
+  for (const t of json?.activity?.tasks || []) {
+    const local = t?.completedLocal || t?.startedLocal || "";
+    const day = String(local).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    byDay.set(day, (byDay.get(day) || 0) + (Number(t?.xpAwarded) || 0));
+  }
+  return byDay;
 }
 
 /**
- * Upsert today's MA XP into daily_progress.per_app.math_academy.xp
+ * Upsert one day's MA XP into daily_progress.per_app.math_academy.xp
  * for one student. Same read-modify-write pattern as the in-app
- * dailyProgress writers; idempotent.
+ * dailyProgress writers; idempotent. The xp value comes from the
+ * per-student windowed activity call (no MA call here).
  */
-async function syncStudentDay(supabase, studentId, day, maId) {
-  const xp = await maActivityXp(maId, day, day);
+async function syncStudentDay(supabase, studentId, day, xp) {
   if (xp <= 0) return { studentId, day, xp: 0, skipped: true };
 
   const { data: existing } = await supabase
@@ -189,12 +203,22 @@ export default async function handler(req, res) {
     );
     const days = Array.from({ length: windowDays }, (_, i) => denverDateISO(i));
 
+    const windowStart = days[days.length - 1]; // oldest day in window
+    const windowEnd = days[0]; // today
+
     const results = [];
     for (const link of allLinks) {
       try {
+        // One MA call per student for the whole window, then write
+        // each day's bucket to Supabase (no further MA calls).
+        const byDay = await maActivityByDay(
+          link.external_id, windowStart, windowEnd,
+        );
         const dayResults = await Promise.all(
           days.map((day) =>
-            syncStudentDay(supabase, link.student_id, day, link.external_id),
+            syncStudentDay(
+              supabase, link.student_id, day, byDay.get(day) || 0,
+            ),
           ),
         );
         results.push(...dayResults);

@@ -152,6 +152,14 @@ export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(204).end();
 
+  // Diagnostic lookup mode (kept inside this function because the
+  // Vercel plan caps us at 12 serverless functions):
+  //   ?lookup=<partial display name> → students matching + their MA
+  //   link rows. Read-only, first 5 matches.
+  if (req.query.lookup) {
+    return lookupHandler(req, res);
+  }
+
   const studentId = req.query.student;
   if (!studentId) {
     return res.status(400).json({ error: "missing ?student=<id>" });
@@ -306,6 +314,48 @@ export default async function handler(req, res) {
         ? { details: err.message, ...(err.debugExtras || {}) }
         : {}),
     });
+  }
+}
+
+// ---- Diagnostic lookup (?lookup=<name>) ----
+async function lookupHandler(req, res) {
+  const name = String(req.query.lookup || "").trim();
+  if (name.length < 3) {
+    return res.status(400).json({ error: "?lookup= needs at least 3 chars" });
+  }
+  try {
+    const supabase = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_ROLE_KEY
+    );
+    const { data: students, error } = await supabase
+      .from("students")
+      .select("id, display_name, auth_user_id")
+      .ilike("display_name", `%${name}%`)
+      .limit(5);
+    if (error) throw error;
+
+    const matches = [];
+    for (const st of students || []) {
+      const { data: link } = await supabase
+        .from("student_app_accounts")
+        .select("external_id, enabled, learning_apps!inner(slug)")
+        .eq("student_id", st.id)
+        .eq("learning_apps.slug", "math_academy")
+        .maybeSingle();
+      matches.push({
+        studentId: st.id,
+        displayName: st.display_name,
+        hasAuthUser: !!st.auth_user_id,
+        maLink: link
+          ? { externalId: link.external_id, enabled: link.enabled }
+          : null,
+      });
+    }
+    return res.status(200).json({ matches });
+  } catch (err) {
+    console.error("[math-academy/knowledge lookup]", err.message);
+    return res.status(500).json({ error: "lookup failed" });
   }
 }
 

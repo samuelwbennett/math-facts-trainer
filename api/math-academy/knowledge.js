@@ -135,6 +135,15 @@ async function compareKeys(path) {
 const AUTH_FAILURE_TTL_MS = 10 * 60 * 1000;
 const licenseFailures = new Map(); // vpa studentId → timestamp
 
+// Success cache: the full knowledge build costs TWO upstream MA
+// calls and MA latency spikes past 20s at times, while the dashboard
+// polls every 5 minutes. Serve a 10-minute-fresh copy instantly, and
+// fall back to the last good copy when MA errors or crawls
+// (stale-on-error beats an empty section). Per-lambda memory, so
+// it's an optimization, not a guarantee.
+const KNOWLEDGE_CACHE_TTL_MS = 10 * 60 * 1000;
+const knowledgeCache = new Map(); // vpa studentId → { at, payload }
+
 function licenseInactivePayload(studentId, course = null) {
   return {
     studentId,
@@ -172,6 +181,12 @@ export default async function handler(req, res) {
   const lastFail = licenseFailures.get(studentId);
   if (!debug && lastFail && Date.now() - lastFail < AUTH_FAILURE_TTL_MS) {
     return res.status(200).json(licenseInactivePayload(studentId));
+  }
+
+  // Success cache: fresh copy → answer instantly, skip MA entirely.
+  const cached = knowledgeCache.get(studentId);
+  if (!debug && cached && Date.now() - cached.at < KNOWLEDGE_CACHE_TTL_MS) {
+    return res.status(200).json(cached.payload);
   }
 
   try {
@@ -231,6 +246,11 @@ export default async function handler(req, res) {
       id: String(courseRaw.id),
       name: courseRaw.name || "Current Course",
       percentComplete: Math.round((Number(courseRaw.progress) || 0) * 100),
+      // XP left to finish the current course — MA provides this on
+      // the Beta 5 student record (same field mastery.js passes).
+      xpRemaining: Number.isFinite(Number(courseRaw.xpRemaining))
+        ? Math.round(Number(courseRaw.xpRemaining))
+        : null,
     };
 
     // Step 2: the knowledge profile itself.
@@ -280,7 +300,7 @@ export default async function handler(req, res) {
       ? raw.courses.find((c) => String(c?.id) === course.id)
       : null;
 
-    return res.status(200).json({
+    const payload = {
       studentId,
       asOf: raw?.asOf || raw?.timestamp || new Date().toISOString(),
       course: {
@@ -291,6 +311,11 @@ export default async function handler(req, res) {
       },
       topics,
       summary: summarize(topics),
+    };
+    knowledgeCache.set(studentId, { at: Date.now(), payload });
+
+    return res.status(200).json({
+      ...payload,
       // Shape probe for integration: lets us map MA's real field
       // names without guessing. Truncated; debug-only.
       ...(debug
@@ -307,6 +332,14 @@ export default async function handler(req, res) {
     // integration troubleshooting (route names + upstream status
     // only — no credentials ever appear in err.message).
     console.error("[math-academy/knowledge]", err.message);
+
+    // Stale-on-error: a last good copy (even past TTL) beats an
+    // empty section when MA is slow or briefly down.
+    const stale = knowledgeCache.get(studentId);
+    if (!debug && stale) {
+      return res.status(200).json({ ...stale.payload, _stale: true });
+    }
+
     return res.status(err.code === "UNCONFIGURED" ? 503 : 502).json({
       error: "KNOWLEDGE_PROFILE_UNAVAILABLE",
       retryable: err.code !== "UNCONFIGURED",
@@ -328,16 +361,11 @@ async function lookupHandler(req, res) {
       process.env.SUPABASE_URL,
       process.env.SUPABASE_SERVICE_ROLE_KEY
     );
-    // ?lookup=auth:<uuid> resolves by auth_user_id — exactly what the
-    // dashboard's fetchLinkedStudent() does — so we can see which
-    // students row a given login lands on.
-    let query = supabase.from("students").select("id, display_name, auth_user_id");
-    if (name.startsWith("auth:")) {
-      query = query.eq("auth_user_id", name.slice(5)).limit(5);
-    } else {
-      query = query.ilike("display_name", `%${name}%`).limit(5);
-    }
-    const { data: students, error } = await query;
+    const { data: students, error } = await supabase
+      .from("students")
+      .select("id, display_name, auth_user_id")
+      .ilike("display_name", `%${name}%`)
+      .limit(5);
     if (error) throw error;
 
     const matches = [];
@@ -351,7 +379,7 @@ async function lookupHandler(req, res) {
       matches.push({
         studentId: st.id,
         displayName: st.display_name,
-        authUserId: st.auth_user_id || null,
+        hasAuthUser: !!st.auth_user_id,
         maLink: link
           ? { externalId: link.external_id, enabled: link.enabled }
           : null,

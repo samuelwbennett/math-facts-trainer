@@ -50,14 +50,14 @@ const SCHEDULE_KEYS = [
 // student id (returned as student.id from the partner API) is the
 // stable identifier — username can change, the integer can't.
 //
-//   https://www.mathacademy.com/students/<numericId>/activity
-//
-// `dailyTaskPath(numericId)` builds the path portion that's appended
-// to the deepLinkBaseUrl ("https://www.mathacademy.com") in the
-// orchestration adapter.
-function dailyTaskPath(numericId) {
-  if (numericId == null) return "/";
-  return `/students/${encodeURIComponent(numericId)}/activity`;
+// IMPORTANT (fixed 2026-07-29): /students/<numericId>/activity is the
+// SUPERVISOR route — it works for partner/teacher accounts but a
+// student clicking it from their own login gets bounced to the wrong
+// page. Students' own task page is /learn, so every launch link now
+// points there; Math Academy routes the signed-in student to their
+// daily tasks.
+function dailyTaskPath(_numericId) {
+  return "/learn";
 }
 
 // Build the nextDrill object that the dashboard uses for the launch
@@ -66,8 +66,7 @@ function dailyTaskPath(numericId) {
 //   2. Goal hit (todayXp >= goal && goal > 0) → bonus-practice copy.
 //   3. Has a current course → "<Course> — N% complete".
 //   4. Fallback → generic "Continue Math Academy".
-// All variants deep-link to /students/<numericId>/activity so the
-// click lands on this student's MA activity page.
+// All variants deep-link to /learn — the student's own task page.
 function buildNextDrill({ course, dailyGoalXp, todayXp, maNumericId }) {
   const path = dailyTaskPath(maNumericId);
   if (dailyGoalXp === 0) {

@@ -50,7 +50,10 @@
 
 import { createClient } from "@supabase/supabase-js";
 
-const MA_BASE_URL_BETA5 = "https://mathacademy.com/api/beta5";
+// Beta 9 for the student/currentCourse lookup too (2026-08-05, at
+// Math Academy's request — beta5/beta6 being retired). Field shapes
+// are identical.
+const MA_BASE_URL_STUDENT = "https://mathacademy.com/api/beta9";
 const MA_BASE_URL_BETA9 =
   process.env.MA_KNOWLEDGE_API_BASE || "https://mathacademy.com/api/beta9";
 
@@ -228,7 +231,7 @@ export default async function handler(req, res) {
     // Step 1: current course (Beta 5 student endpoint, known-good) —
     // the documented knowledge route requires a courseId.
     const studentResp = await maRequest(
-      MA_BASE_URL_BETA5,
+      MA_BASE_URL_STUDENT,
       `/students/${encodeURIComponent(maId)}`
     );
     const courseRaw = studentResp?.student?.currentCourse || null;

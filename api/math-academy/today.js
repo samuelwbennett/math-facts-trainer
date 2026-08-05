@@ -5,21 +5,44 @@
 // Same shape as reading-academy/api/_handlers/today.js and the
 // in-house /api/today endpoints.
 //
-// Reads from Math Academy's Beta 5 partner API (read-only, public
+// Reads from Math Academy's Beta 9 partner API (read-only, public
 // key only). Logic:
 //   - Not linked → kind:"none", "Connect Math Academy account"
 //   - Daily goal = 0 (rest day) → kind:"none", "Rest day"
 //   - todayXp >= dailyGoalXp → kind:"none", "Goal met"
 //   - Otherwise → kind:"drill" with course + XP-to-goal subtitle
 //
+// Beta 9 migration (2026-08-05, at Math Academy's request):
+//   - Base URL beta5 → beta9; activity range moves from
+//     Start-Date/End-Date headers to ?startDate=&endDate= params.
+//   - 5-minute success cache per student + stale-on-error, to pace
+//     our calls against MA's servers.
+//   - Launch path fixed to /learn (the numeric /students/<id>/…
+//     route is supervisor-only; matches snapshot.js fix 2026-07-29).
+//
 // CORS: Access-Control-Allow-Origin: *.
 // ============================================================
 
 import { createClient } from "@supabase/supabase-js";
 
-const MA_BASE_URL = "https://mathacademy.com/api/beta5";
+const MA_BASE_URL = "https://mathacademy.com/api/beta9";
 const CONTRACT_VERSION = "1.0";
 const APP_SLUG = "math_academy";
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const todayCache = new Map(); // vpa studentId → { at, payload }
+
+function cacheGet(key) {
+  const e = todayCache.get(key);
+  return e && Date.now() - e.at < CACHE_TTL_MS ? e.payload : null;
+}
+function cacheSet(key, payload) {
+  if (todayCache.size > 500) todayCache.clear();
+  todayCache.set(key, { at: Date.now(), payload });
+}
+function cacheStale(key) {
+  return todayCache.get(key)?.payload || null;
+}
 
 const SCHEDULE_KEYS = [
   "sunGoal", "monGoal", "tueGoal", "wedGoal",
@@ -46,12 +69,14 @@ function pickTodayGoal(schedule) {
   return Number(schedule[SCHEDULE_KEYS[denverDayOfWeek()]]) || 0;
 }
 
-function dailyTaskPath(numericId) {
-  if (numericId == null) return "/";
-  return `/students/${encodeURIComponent(numericId)}/activity`;
+// Students' own task page — mathacademy.com/learn. The numeric
+// /students/<id>/activity route is the supervisor view and bounces
+// students to the wrong page.
+function dailyTaskPath(_numericId) {
+  return "/learn";
 }
 
-async function maGet(path, extraHeaders = {}) {
+async function maGet(path) {
   const publicKey = process.env.MA_PUBLIC_API_KEY;
   if (!publicKey) throw new Error("MA_PUBLIC_API_KEY env var not configured");
   const res = await fetch(`${MA_BASE_URL}${path}`, {
@@ -59,7 +84,6 @@ async function maGet(path, extraHeaders = {}) {
       "Accept": "application/json",
       "Content-Type": "application/json",
       "Public-API-Key": publicKey,
-      ...extraHeaders,
     },
   });
   if (!res.ok) {
@@ -82,6 +106,12 @@ export default async function handler(req, res) {
   if (!studentId) return res.status(400).json({ error: "missing ?student=<id>" });
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     return res.status(500).json({ error: "supabase env not configured" });
+  }
+
+  const cached = cacheGet(studentId);
+  if (cached && cached._date === denverDateISO()) {
+    const { _date, ...payload } = cached;
+    return res.status(200).json({ ...payload, _cached: true });
   }
 
   try {
@@ -119,9 +149,10 @@ export default async function handler(req, res) {
 
     const [studentResp, todayResp] = await Promise.all([
       maGet(`/students/${encodeURIComponent(maId)}`),
-      maGet(`/students/${encodeURIComponent(maId)}/activity`, {
-        "Start-Date": today, "End-Date": today,
-      }),
+      maGet(
+        `/students/${encodeURIComponent(maId)}/activity` +
+          `?startDate=${today}&endDate=${today}`
+      ),
     ]);
 
     const studentObj = studentResp?.student || {};
@@ -131,9 +162,11 @@ export default async function handler(req, res) {
     const maNumericId = studentObj.id ?? null;
     const path = dailyTaskPath(maNumericId);
 
-    // Rest day
+    let payload;
+
     if (dailyGoalXp === 0) {
-      return res.status(200).json({
+      // Rest day
+      payload = {
         studentId, appId: APP_SLUG,
         recommendation: {
           kind: "none",
@@ -145,12 +178,10 @@ export default async function handler(req, res) {
           path, reason: "rest_day",
         },
         blocksRemaining: 0,
-      });
-    }
-
-    // Goal met
-    if (todayXp >= dailyGoalXp) {
-      return res.status(200).json({
+      };
+    } else if (todayXp >= dailyGoalXp) {
+      // Goal met
+      payload = {
         studentId, appId: APP_SLUG,
         recommendation: {
           kind: "none",
@@ -160,34 +191,42 @@ export default async function handler(req, res) {
           path, reason: "goal_met",
         },
         blocksRemaining: 0,
-      });
+      };
+    } else {
+      // Below goal → drill
+      const xpToGoal = Math.max(0, dailyGoalXp - todayXp);
+      payload = {
+        studentId, appId: APP_SLUG,
+        recommendation: {
+          kind: "drill",
+          headline: course
+            ? `Continue ${course.name}`
+            : "Continue Math Academy",
+          subtitle: course
+            ? `${Math.round((course.progress ?? 0) * 100)}% complete · ${xpToGoal} XP to today's goal of ${dailyGoalXp}.`
+            : `${xpToGoal} XP to today's goal of ${dailyGoalXp}.`,
+          estimatedMinutes: Math.max(5, Math.ceil(xpToGoal * 1.5)),
+          priority: todayXp === 0 ? "high" : "medium",
+          path,
+          reason: todayXp === 0 ? "no_xp_yet" : "below_goal",
+          details: {
+            courseId: course?.id ?? null,
+            courseName: course?.name ?? null,
+            courseProgress: course?.progress ?? null,
+          },
+        },
+        blocksRemaining: 1,
+      };
     }
 
-    // Below goal → drill
-    const xpToGoal = Math.max(0, dailyGoalXp - todayXp);
-    return res.status(200).json({
-      studentId, appId: APP_SLUG,
-      recommendation: {
-        kind: "drill",
-        headline: course
-          ? `Continue ${course.name}`
-          : "Continue Math Academy",
-        subtitle: course
-          ? `${Math.round((course.progress ?? 0) * 100)}% complete · ${xpToGoal} XP to today's goal of ${dailyGoalXp}.`
-          : `${xpToGoal} XP to today's goal of ${dailyGoalXp}.`,
-        estimatedMinutes: Math.max(5, Math.ceil(xpToGoal * 1.5)),
-        priority: todayXp === 0 ? "high" : "medium",
-        path,
-        reason: todayXp === 0 ? "no_xp_yet" : "below_goal",
-        details: {
-          courseId: course?.id ?? null,
-          courseName: course?.name ?? null,
-          courseProgress: course?.progress ?? null,
-        },
-      },
-      blocksRemaining: 1,
-    });
+    cacheSet(studentId, { ...payload, _date: today });
+    return res.status(200).json(payload);
   } catch (err) {
+    const stale = cacheStale(studentId);
+    if (stale) {
+      const { _date, ...payload } = stale;
+      return res.status(200).json({ ...payload, _stale: true });
+    }
     return res.status(500).json({ error: "today fetch failed", details: err.message });
   }
 }

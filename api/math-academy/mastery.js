@@ -33,7 +33,26 @@
 
 import { createClient } from "@supabase/supabase-js";
 
-const MA_BASE_URL = "https://mathacademy.com/api/beta5";
+// Beta 9 (2026-08-05, at Math Academy's request — beta5/beta6 being
+// retired). The student/currentCourse field shapes are identical.
+const MA_BASE_URL = "https://mathacademy.com/api/beta9";
+
+// 10-minute success cache + stale-on-error, to pace calls against
+// MA's servers (same pattern as knowledge.js).
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const masteryCache = new Map(); // vpa studentId → { at, payload }
+
+function cacheGet(key) {
+  const e = masteryCache.get(key);
+  return e && Date.now() - e.at < CACHE_TTL_MS ? e.payload : null;
+}
+function cacheSet(key, payload) {
+  if (masteryCache.size > 500) masteryCache.clear();
+  masteryCache.set(key, { at: Date.now(), payload });
+}
+function cacheStale(key) {
+  return masteryCache.get(key)?.payload || null;
+}
 
 async function maGet(path) {
   const publicKey = process.env.MA_PUBLIC_API_KEY;
@@ -61,6 +80,11 @@ export default async function handler(req, res) {
   const studentId = req.query.student;
   if (!studentId) {
     return res.status(400).json({ error: "missing ?student=<id>" });
+  }
+
+  const cached = cacheGet(studentId);
+  if (cached) {
+    return res.status(200).json({ ...cached, _cached: true });
   }
 
   try {
@@ -100,7 +124,7 @@ export default async function handler(req, res) {
     const progress01 = Number(course.progress) || 0;
     const pct = Math.round(progress01 * 100);
 
-    return res.status(200).json({
+    const payload = {
       studentId,
       strands: [
         {
@@ -116,8 +140,14 @@ export default async function handler(req, res) {
           xpRemaining: typeof course.xpRemaining === "number" ? course.xpRemaining : null,
         },
       ],
-    });
+    };
+    cacheSet(studentId, payload);
+    return res.status(200).json(payload);
   } catch (err) {
+    const stale = cacheStale(studentId);
+    if (stale) {
+      return res.status(200).json({ ...stale, _stale: true });
+    }
     return res.status(500).json({
       error: "mastery fetch failed",
       details: err.message,

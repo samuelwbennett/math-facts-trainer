@@ -5,22 +5,40 @@
 // Same shape as reading-academy/api/_handlers/xp.js and the in-house
 // /api/xp endpoints.
 //
-// Reads from Math Academy's Beta 5 partner API. Each window is one
-// partner-API call (six in parallel for the six windows). Math
-// Academy's activity endpoint accepts Start-Date + End-Date headers
-// and returns activity.totals.xpAwarded for that range.
-//
-// lastEarnedAt is approximated by checking today → yesterday →
-// (most recent day with non-zero XP in the past 30) since the
-// partner API doesn't expose a per-day breakdown without iterating.
+// Beta 9 migration (2026-08-05, at Math Academy's request):
+//   - Base URL beta5 → beta9; activity range moves from
+//     Start-Date/End-Date headers to ?startDate=&endDate= params.
+//   - TWO MA calls instead of six: Beta 9's activity response
+//     includes the per-task list (tasks[].completedLocal +
+//     xpAwarded), so today / yesterday / thisWeek / lastWeek /
+//     thisMonth are all derived by bucketing ONE 30-day window's
+//     tasks by local date. allTime still needs its own call.
+//   - lastEarnedAt is now exact (latest task in the 30-day window)
+//     instead of the old day-granularity approximation.
+//   - 10-minute success cache per student + stale-on-error.
 // ============================================================
 
-const MA_BASE_URL = "https://mathacademy.com/api/beta5";
+const MA_BASE_URL = "https://mathacademy.com/api/beta9";
 const CONTRACT_VERSION = "1.0";
 const APP_SLUG = "math_academy";
-const ALL_TIME_FLOOR = "2010-01-01"; // Math Academy launched 2014; this is a safe floor.
+const ALL_TIME_FLOOR = "2010-01-01"; // Math Academy launched 2014; safe floor.
 
 import { createClient } from "@supabase/supabase-js";
+
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const xpCache = new Map(); // vpa studentId → { at, payload }
+
+function cacheGet(key) {
+  const e = xpCache.get(key);
+  return e && Date.now() - e.at < CACHE_TTL_MS ? e.payload : null;
+}
+function cacheSet(key, payload) {
+  if (xpCache.size > 500) xpCache.clear();
+  xpCache.set(key, { at: Date.now(), payload });
+}
+function cacheStale(key) {
+  return xpCache.get(key)?.payload || null;
+}
 
 function denverDateISO(daysAgo = 0) {
   const today = new Intl.DateTimeFormat("en-CA", {
@@ -37,27 +55,50 @@ function denverDateISO(daysAgo = 0) {
   return `${yy}-${mm}-${dd}`;
 }
 
-async function maActivityXp(maId, startDate, endDate) {
+async function maGet(path) {
   const publicKey = process.env.MA_PUBLIC_API_KEY;
   if (!publicKey) throw new Error("MA_PUBLIC_API_KEY env var not configured");
-  const res = await fetch(
-    `${MA_BASE_URL}/students/${encodeURIComponent(maId)}/activity`,
-    {
-      headers: {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Public-API-Key": publicKey,
-        "Start-Date": startDate,
-        "End-Date": endDate,
-      },
+  const res = await fetch(`${MA_BASE_URL}${path}`, {
+    headers: {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Public-API-Key": publicKey,
     },
-  );
+  });
   if (!res.ok) {
-    // Don't blow up a 6-call fan-out on a single bad window; return 0.
-    return 0;
+    let body = "";
+    try { body = (await res.text()).slice(0, 200); } catch {}
+    const err = new Error(`MA ${path} → HTTP ${res.status}${body ? ` — ${body}` : ""}`);
+    err.status = res.status;
+    throw err;
   }
-  const json = await res.json();
-  return Number(json?.activity?.totals?.xpAwarded) || 0;
+  return res.json();
+}
+
+// Beta 9 activity tasks → per-local-date XP buckets, plus the latest
+// task completion timestamp string ("YYYY-MM-DD HH:MM:SS" local).
+function bucketTasks(tasks) {
+  const byDay = new Map();
+  let latestLocal = null;
+  for (const t of tasks || []) {
+    const local = t?.completedLocal || t?.startedLocal || "";
+    const day = String(local).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const xp = Number(t?.xpAwarded) || 0;
+    byDay.set(day, (byDay.get(day) || 0) + xp);
+    if (xp > 0 && (!latestLocal || String(local) > latestLocal)) {
+      latestLocal = String(local);
+    }
+  }
+  return { byDay, latestLocal };
+}
+
+function sumDaysBetween(byDay, startISO, endISO) {
+  let sum = 0;
+  for (const [day, xp] of byDay) {
+    if (day >= startISO && day <= endISO) sum += xp;
+  }
+  return sum;
 }
 
 export default async function handler(req, res) {
@@ -72,6 +113,11 @@ export default async function handler(req, res) {
   if (!studentId) return res.status(400).json({ error: "missing ?student=<id>" });
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     return res.status(500).json({ error: "supabase env not configured" });
+  }
+
+  const cached = cacheGet(studentId);
+  if (cached) {
+    return res.status(200).json({ ...cached, _cached: true });
   }
 
   try {
@@ -106,39 +152,49 @@ export default async function handler(req, res) {
     const endLastWk    = denverDateISO(7);
     const startThisMo  = denverDateISO(29);
 
-    // Six windows, parallel.
-    const [
-      todayXp, yesterdayXp, thisWeekXp, lastWeekXp, thisMonthXp, allTimeXp,
-    ] = await Promise.all([
-      maActivityXp(maId, today, today),
-      maActivityXp(maId, yesterday, yesterday),
-      maActivityXp(maId, startThisWk, today),
-      maActivityXp(maId, startLastWk, endLastWk),
-      maActivityXp(maId, startThisMo, today),
-      maActivityXp(maId, ALL_TIME_FLOOR, today),
+    // Two calls: one 30-day window (bucketed per day) + all-time totals.
+    const [monthResp, allTimeResp] = await Promise.all([
+      maGet(
+        `/students/${encodeURIComponent(maId)}/activity` +
+          `?startDate=${startThisMo}&endDate=${today}`
+      ),
+      maGet(
+        `/students/${encodeURIComponent(maId)}/activity` +
+          `?startDate=${ALL_TIME_FLOOR}&endDate=${today}`
+      ),
     ]);
 
-    // Approximate lastEarnedAt: highest day with non-zero XP we know about.
+    const { byDay, latestLocal } = bucketTasks(monthResp?.activity?.tasks);
+    const thisMonthXp =
+      Number(monthResp?.activity?.totals?.xpAwarded) ||
+      sumDaysBetween(byDay, startThisMo, today);
+    const allTimeXp = Number(allTimeResp?.activity?.totals?.xpAwarded) || 0;
+
+    // lastEarnedAt: exact within the 30-day window ("YYYY-MM-DD HH:MM:SS"
+    // local → ISO-ish marker at that date). Older-than-30-days earnings
+    // fall back to null, matching the old behavior's spirit.
     let lastEarnedAt = null;
-    if (todayXp > 0) lastEarnedAt = `${today}T12:00:00.000Z`;
-    else if (yesterdayXp > 0) lastEarnedAt = `${yesterday}T12:00:00.000Z`;
-    else if (thisWeekXp > 0 || lastWeekXp > 0 || thisMonthXp > 0) {
-      // We only know it was within the last 30 days — point at the
-      // start-of-thisWeek as a conservative "recent" marker.
-      lastEarnedAt = `${startThisWk}T12:00:00.000Z`;
+    if (latestLocal) {
+      lastEarnedAt = `${latestLocal.slice(0, 10)}T12:00:00.000Z`;
     }
 
-    return res.status(200).json({
+    const payload = {
       studentId, appId: APP_SLUG,
-      today: todayXp,
-      yesterday: yesterdayXp,
-      thisWeek: thisWeekXp,
-      lastWeek: lastWeekXp,
+      today: byDay.get(today) || 0,
+      yesterday: byDay.get(yesterday) || 0,
+      thisWeek: sumDaysBetween(byDay, startThisWk, today),
+      lastWeek: sumDaysBetween(byDay, startLastWk, endLastWk),
       thisMonth: thisMonthXp,
       allTime: allTimeXp,
       lastEarnedAt,
-    });
+    };
+    cacheSet(studentId, payload);
+    return res.status(200).json(payload);
   } catch (err) {
+    const stale = cacheStale(studentId);
+    if (stale) {
+      return res.status(200).json({ ...stale, _stale: true });
+    }
     return res.status(500).json({ error: "xp fetch failed", details: err.message });
   }
 }

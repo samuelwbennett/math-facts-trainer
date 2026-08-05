@@ -328,11 +328,16 @@ async function lookupHandler(req, res) {
       process.env.SUPABASE_URL,
       process.env.SUPABASE_SERVICE_ROLE_KEY
     );
-    const { data: students, error } = await supabase
-      .from("students")
-      .select("id, display_name, auth_user_id")
-      .ilike("display_name", `%${name}%`)
-      .limit(5);
+    // ?lookup=auth:<uuid> resolves by auth_user_id — exactly what the
+    // dashboard's fetchLinkedStudent() does — so we can see which
+    // students row a given login lands on.
+    let query = supabase.from("students").select("id, display_name, auth_user_id");
+    if (name.startsWith("auth:")) {
+      query = query.eq("auth_user_id", name.slice(5)).limit(5);
+    } else {
+      query = query.ilike("display_name", `%${name}%`).limit(5);
+    }
+    const { data: students, error } = await query;
     if (error) throw error;
 
     const matches = [];
@@ -346,7 +351,7 @@ async function lookupHandler(req, res) {
       matches.push({
         studentId: st.id,
         displayName: st.display_name,
-        hasAuthUser: !!st.auth_user_id,
+        authUserId: st.auth_user_id || null,
         maLink: link
           ? { externalId: link.external_id, enabled: link.enabled }
           : null,

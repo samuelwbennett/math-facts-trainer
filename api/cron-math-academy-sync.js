@@ -101,9 +101,24 @@ async function maActivityByDay(maId, startDate, endDate) {
   const json = await res.json();
   const byDay = new Map();
   for (const t of json?.activity?.tasks || []) {
-    const local = t?.completedLocal || t?.startedLocal || "";
-    const day = String(local).slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    // LIVE beta9 returns completedLocal/startedLocal as null (doc's
+    // example notwithstanding) — bucket on the epoch `completed`/
+    // `started` fields, Denver-local. Observed ms; tolerate seconds.
+    let day = null;
+    const local = t?.completedLocal || t?.startedLocal;
+    if (local && /^\d{4}-\d{2}-\d{2}/.test(String(local))) {
+      day = String(local).slice(0, 10);
+    } else {
+      const raw = Number(t?.completed ?? t?.started);
+      if (Number.isFinite(raw) && raw > 0) {
+        const ms = raw > 1e11 ? raw : raw * 1000;
+        day = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "America/Denver",
+          year: "numeric", month: "2-digit", day: "2-digit",
+        }).format(new Date(ms));
+      }
+    }
+    if (!day) continue;
     byDay.set(day, (byDay.get(day) || 0) + (Number(t?.xpAwarded) || 0));
   }
   return byDay;

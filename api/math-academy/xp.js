@@ -115,8 +115,10 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "supabase env not configured" });
   }
 
+  const debug = req.query.debug === "1";
+
   const cached = cacheGet(studentId);
-  if (cached) {
+  if (cached && !debug) {
     return res.status(200).json({ ...cached, _cached: true });
   }
 
@@ -189,6 +191,20 @@ export default async function handler(req, res) {
       lastEarnedAt,
     };
     cacheSet(studentId, payload);
+    if (debug) {
+      // Shape-only diagnostics: how many tasks came back and what the
+      // first one looks like (no student PII beyond ids/topic names).
+      const tasks = monthResp?.activity?.tasks || [];
+      return res.status(200).json({
+        ...payload,
+        _debug: {
+          monthTaskCount: Array.isArray(tasks) ? tasks.length : null,
+          monthActivityKeys: Object.keys(monthResp?.activity || {}),
+          firstTaskSample: JSON.stringify(tasks[0] ?? null).slice(0, 600),
+          monthTotalsRaw: monthResp?.activity?.totals ?? null,
+        },
+      });
+    }
     return res.status(200).json(payload);
   } catch (err) {
     const stale = cacheStale(studentId);

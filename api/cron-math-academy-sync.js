@@ -45,6 +45,26 @@ const APP_SLUG = "math_academy";
 const BACKFILL_DAYS = Number(process.env.MA_SYNC_BACKFILL_DAYS) || 7;
 const MAX_BACKFILL_DAYS = 60; // safety cap for the ?days= override
 
+// Sync allowlist (2026-08-05, per Samuel — easing load on Math
+// Academy's servers at their request): only these VPA student ids
+// are synced by the daily job. Every other MA-linked student is
+// SKIPPED (their MA XP will not flow into daily_progress /
+// attendance credit while this is in place).
+//
+// Override without a code change via the MA_SYNC_STUDENT_IDS env
+// var: a comma-separated list of VPA student UUIDs, or "all" to
+// restore syncing for everyone.
+const DEFAULT_SYNC_STUDENT_IDS = [
+  "c189d7ad-99bc-4ed3-a386-40ff720ced86", // Jackson L.
+];
+
+function allowedStudentIds() {
+  const raw = (process.env.MA_SYNC_STUDENT_IDS || "").trim();
+  if (!raw) return new Set(DEFAULT_SYNC_STUDENT_IDS);
+  if (raw.toLowerCase() === "all") return null; // null → no filter
+  return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
 function denverDateISO(daysAgo = 0) {
   const today = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Denver",
@@ -182,7 +202,14 @@ export default async function handler(req, res) {
       .eq("enabled", true)
       .not("external_id", "is", null);
     if (linksErr) throw linksErr;
-    const allLinks = links || [];
+
+    // Apply the sync allowlist — see DEFAULT_SYNC_STUDENT_IDS above.
+    const allowed = allowedStudentIds();
+    const allLinksUnfiltered = links || [];
+    const allLinks = allowed
+      ? allLinksUnfiltered.filter((l) => allowed.has(l.student_id))
+      : allLinksUnfiltered;
+    const skipped = allLinksUnfiltered.length - allLinks.length;
 
     if (allLinks.length === 0) {
       return res.status(200).json({ ok: true, synced: 0, students: 0 });
@@ -236,6 +263,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       students: allLinks.length,
+      studentsSkippedByAllowlist: skipped,
       results_count: results.length,
       synced,
       failed,

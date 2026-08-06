@@ -75,22 +75,41 @@ async function maGet(path) {
   return res.json();
 }
 
-// Beta 9 activity tasks → per-local-date XP buckets, plus the latest
-// task completion timestamp string ("YYYY-MM-DD HH:MM:SS" local).
+// Task timestamp → Denver-local YYYY-MM-DD. The LIVE beta9 API
+// returns completedLocal/startedLocal as null (unlike the doc's
+// example) but always has epoch `completed`/`started` — observed
+// in ms; tolerate seconds too per the doc's history note.
+function taskDay(t) {
+  const local = t?.completedLocal || t?.startedLocal;
+  if (local && /^\d{4}-\d{2}-\d{2}/.test(String(local))) {
+    return String(local).slice(0, 10);
+  }
+  const raw = Number(t?.completed ?? t?.started);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const ms = raw > 1e11 ? raw : raw * 1000;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Denver",
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(ms));
+}
+
+// Beta 9 activity tasks → per-Denver-date XP buckets, plus the
+// latest XP-earning task's epoch ms (for an exact lastEarnedAt).
 function bucketTasks(tasks) {
   const byDay = new Map();
-  let latestLocal = null;
+  let latestMs = null;
   for (const t of tasks || []) {
-    const local = t?.completedLocal || t?.startedLocal || "";
-    const day = String(local).slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const day = taskDay(t);
+    if (!day) continue;
     const xp = Number(t?.xpAwarded) || 0;
     byDay.set(day, (byDay.get(day) || 0) + xp);
-    if (xp > 0 && (!latestLocal || String(local) > latestLocal)) {
-      latestLocal = String(local);
+    const raw = Number(t?.completed ?? t?.started);
+    if (xp > 0 && Number.isFinite(raw) && raw > 0) {
+      const ms = raw > 1e11 ? raw : raw * 1000;
+      if (!latestMs || ms > latestMs) latestMs = ms;
     }
   }
-  return { byDay, latestLocal };
+  return { byDay, latestMs };
 }
 
 function sumDaysBetween(byDay, startISO, endISO) {
@@ -166,19 +185,15 @@ export default async function handler(req, res) {
       ),
     ]);
 
-    const { byDay, latestLocal } = bucketTasks(monthResp?.activity?.tasks);
+    const { byDay, latestMs } = bucketTasks(monthResp?.activity?.tasks);
     const thisMonthXp =
       Number(monthResp?.activity?.totals?.xpAwarded) ||
       sumDaysBetween(byDay, startThisMo, today);
     const allTimeXp = Number(allTimeResp?.activity?.totals?.xpAwarded) || 0;
 
-    // lastEarnedAt: exact within the 30-day window ("YYYY-MM-DD HH:MM:SS"
-    // local → ISO-ish marker at that date). Older-than-30-days earnings
-    // fall back to null, matching the old behavior's spirit.
-    let lastEarnedAt = null;
-    if (latestLocal) {
-      lastEarnedAt = `${latestLocal.slice(0, 10)}T12:00:00.000Z`;
-    }
+    // lastEarnedAt: exact within the 30-day window. Older-than-30-days
+    // earnings fall back to null, matching the old behavior's spirit.
+    const lastEarnedAt = latestMs ? new Date(latestMs).toISOString() : null;
 
     const payload = {
       studentId, appId: APP_SLUG,

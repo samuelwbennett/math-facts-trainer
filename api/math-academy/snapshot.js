@@ -143,13 +143,29 @@ function pickTodayGoal(schedule) {
 }
 
 // Beta 9 activity tasks → { "YYYY-MM-DD": xpAwarded } buckets, keyed
-// on the task's local completion date (falls back to start date).
+// on the task's Denver-local completion date (falls back to start).
+// NOTE: the LIVE beta9 API returns completedLocal/startedLocal as
+// null (unlike the doc's example) — the epoch `completed`/`started`
+// fields are authoritative. Observed in ms; tolerate seconds too.
+function taskDay(t) {
+  const local = t?.completedLocal || t?.startedLocal;
+  if (local && /^\d{4}-\d{2}-\d{2}/.test(String(local))) {
+    return String(local).slice(0, 10);
+  }
+  const raw = Number(t?.completed ?? t?.started);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const ms = raw > 1e11 ? raw : raw * 1000;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Denver",
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(ms));
+}
+
 function xpByDay(tasks) {
   const byDay = new Map();
   for (const t of tasks || []) {
-    const local = t?.completedLocal || t?.startedLocal || "";
-    const day = String(local).slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const day = taskDay(t);
+    if (!day) continue;
     byDay.set(day, (byDay.get(day) || 0) + (Number(t?.xpAwarded) || 0));
   }
   return byDay;

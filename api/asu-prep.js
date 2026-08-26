@@ -148,6 +148,79 @@ async function snapshotView() {
 
 // ---------------- progress view ----------------
 
+// Canvas GET that follows pagination (Link: rel="next") up to
+// `maxPages`. Course assignment/submission lists can exceed one page.
+async function canvasGetPaged(path, maxPages = 3) {
+  const base = process.env.CANVAS_BASE_URL;
+  const token = process.env.CANVAS_API_TOKEN;
+  if (!base || !token) {
+    const e = new Error("CANVAS env vars not configured");
+    e.unconfigured = true;
+    throw e;
+  }
+  let url = `${base.replace(/\/$/, "")}${path}`;
+  const out = [];
+  for (let i = 0; i < maxPages && url; i++) {
+    const res = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      const body = await safeText(res);
+      throw new Error(
+        `Canvas ${path} → HTTP ${res.status} ${res.statusText}${body ? ` — ${body}` : ""}`
+      );
+    }
+    const page = await res.json();
+    if (Array.isArray(page)) out.push(...page);
+    const link = res.headers.get("link") || "";
+    const next = link
+      .split(",")
+      .find((part) => part.includes('rel="next"'));
+    url = next ? next.split(";")[0].trim().replace(/^<|>$/g, "") : null;
+  }
+  return out;
+}
+
+// A submission counts as "done" when the student actually turned
+// something in, it was graded, or it was excused. `unsubmitted`
+// placeholder rows (Canvas returns one per assignment) don't count.
+function isDoneSubmission(s) {
+  if (!s) return false;
+  if (s.excused === true) return true;
+  if (s.submitted_at) return true;
+  return s.workflow_state === "graded" && s.score !== null && s.score !== undefined;
+}
+
+// Real per-course completion: assignments turned in / total published
+// assignments. Canvas's module-requirement progress (course_progress)
+// is NOT this — ASU courses define only a handful of requirement
+// checkpoints, so it reads absurdly high (a course with 2 trivial
+// requirements met shows "100%"). Confirmed against Jackson's real
+// courses 2026-08-26; requirement numbers are still passed through
+// for reference.
+async function assignmentCompletion(courseId) {
+  const [assignments, submissions] = await Promise.all([
+    canvasGetPaged(`/api/v1/courses/${courseId}/assignments?per_page=100`),
+    canvasGetPaged(
+      `/api/v1/courses/${courseId}/students/submissions?student_ids[]=self&per_page=100`
+    ),
+  ]);
+
+  const published = (assignments || []).filter((a) => a && a.published !== false);
+  const publishedIds = new Set(published.map((a) => a.id));
+  const done = (submissions || []).filter(
+    (s) => isDoneSubmission(s) && publishedIds.has(s.assignment_id)
+  );
+
+  return {
+    assignmentsTotal: published.length,
+    assignmentsSubmitted: done.length,
+  };
+}
+
 // Linear expected completion between start and end, clamped 0..100.
 function expectedPctFor(startAt, endAt, nowMs = Date.now()) {
   const start = startAt ? Date.parse(startAt) : NaN;
@@ -159,12 +232,11 @@ function expectedPctFor(startAt, endAt, nowMs = Date.now()) {
   return round1(Math.max(0, Math.min(100, pct)));
 }
 
-function shapeCourse(c, baseUrl) {
+function shapeCourse(c, baseUrl, completion) {
   const prog = c.course_progress || null;
-  const reqCount = Number(prog?.requirement_count) || 0;
-  const reqDone = Number(prog?.requirement_completed_count) || 0;
-  const completionPct =
-    reqCount > 0 ? round1((reqDone / reqCount) * 100) : null;
+  const total = completion?.assignmentsTotal ?? 0;
+  const doneCount = completion?.assignmentsSubmitted ?? 0;
+  const completionPct = total > 0 ? round1((doneCount / total) * 100) : null;
 
   const enr = Array.isArray(c.enrollments)
     ? c.enrollments.find((e) => e.type === "student") || c.enrollments[0]
@@ -173,23 +245,39 @@ function shapeCourse(c, baseUrl) {
   const startAt = c.start_at || c.term?.start_at || null;
   const endAt = c.end_at || c.term?.end_at || null;
   const expectedPct = expectedPctFor(startAt, endAt);
+  const paceDeltaPct =
+    completionPct !== null && expectedPct !== null
+      ? round1(completionPct - expectedPct)
+      : null;
+
+  // Translate the pace gap into days using the course's own length —
+  // "-4.2% of a 160-day course" means little; "7 days behind" doesn't.
+  let paceDeltaDays = null;
+  if (paceDeltaPct !== null) {
+    const spanMs = Date.parse(endAt) - Date.parse(startAt);
+    if (Number.isFinite(spanMs) && spanMs > 0) {
+      paceDeltaDays = Math.round((paceDeltaPct / 100) * (spanMs / 86400000));
+    }
+  }
 
   return {
     id: c.id,
     name: c.name || c.course_code || `Course ${c.id}`,
     htmlUrl: `${baseUrl.replace(/\/$/, "")}/courses/${c.id}`,
     completionPct,
-    requirementCount: reqCount,
-    requirementCompleted: reqDone,
+    assignmentsTotal: total,
+    assignmentsSubmitted: doneCount,
+    // Module-requirement numbers kept for reference only — see
+    // assignmentCompletion() for why they are not the headline.
+    requirementCount: Number(prog?.requirement_count) || 0,
+    requirementCompleted: Number(prog?.requirement_completed_count) || 0,
     currentScore: enr?.computed_current_score ?? null,
     currentGrade: enr?.computed_current_grade ?? null,
     startAt,
     endAt,
     expectedPct,
-    paceDeltaPct:
-      completionPct !== null && expectedPct !== null
-        ? round1(completionPct - expectedPct)
-        : null,
+    paceDeltaPct,
+    paceDeltaDays,
   };
 }
 
@@ -201,11 +289,24 @@ async function progressView() {
       "&per_page=50"
   );
 
+  const active = (courses || []).filter(
+    (c) => c && !c.access_restricted_by_date
+  );
+
+  // Per-course assignment/submission counts, fetched concurrently.
+  // A failure in one course shouldn't blank the whole panel.
+  const completions = await Promise.all(
+    active.map((c) =>
+      assignmentCompletion(c.id).catch((err) => {
+        console.error(`[asu-prep/progress] course ${c.id}:`, err.message);
+        return null;
+      })
+    )
+  );
+
   return {
     asOf: new Date().toISOString(),
-    courses: (courses || [])
-      .filter((c) => c && !c.access_restricted_by_date)
-      .map((c) => shapeCourse(c, baseUrl)),
+    courses: active.map((c, i) => shapeCourse(c, baseUrl, completions[i])),
   };
 }
 

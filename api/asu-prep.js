@@ -242,8 +242,19 @@ function shapeCourse(c, baseUrl, completion) {
     ? c.enrollments.find((e) => e.type === "student") || c.enrollments[0]
     : null;
 
-  const startAt = c.start_at || c.term?.start_at || null;
-  const endAt = c.end_at || c.term?.end_at || null;
+  // Pace window: use the course's own dates only when BOTH exist.
+  // ASU's Canvas courses carry no end_at (observed 2026-08-26 — all
+  // pace fields came back null), so fall back to the family's
+  // semester window from the shared schedule sheet (Aug 18 – Dec 18),
+  // overridable without a code change via ASU_PACE_START / _END.
+  let startAt = c.start_at || c.term?.start_at || null;
+  let endAt = c.end_at || c.term?.end_at || null;
+  let paceSource = "course";
+  if (!startAt || !endAt) {
+    startAt = process.env.ASU_PACE_START || "2026-08-18";
+    endAt = process.env.ASU_PACE_END || "2026-12-18";
+    paceSource = "fallback";
+  }
   const expectedPct = expectedPctFor(startAt, endAt);
   const paceDeltaPct =
     completionPct !== null && expectedPct !== null
@@ -275,6 +286,7 @@ function shapeCourse(c, baseUrl, completion) {
     currentGrade: enr?.computed_current_grade ?? null,
     startAt,
     endAt,
+    paceSource,
     expectedPct,
     paceDeltaPct,
     paceDeltaDays,

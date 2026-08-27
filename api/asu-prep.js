@@ -215,9 +215,25 @@ async function assignmentCompletion(courseId) {
     (s) => isDoneSubmission(s) && publishedIds.has(s.assignment_id)
   );
 
+  // What he's actually working on next: the unsubmitted published
+  // assignments in course order. Parents get names, not just counts —
+  // "ask about the Argument Essay" beats "he's 8% done".
+  const doneIds = new Set(done.map((s) => s.assignment_id));
+  const nextAssignments = published
+    .filter((a) => !doneIds.has(a.id))
+    .sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9))
+    .slice(0, 3)
+    .map((a) => ({
+      id: a.id,
+      name: a.name || `Assignment ${a.id}`,
+      dueAt: a.due_at || null,
+      url: a.html_url || null,
+    }));
+
   return {
     assignmentsTotal: published.length,
     assignmentsSubmitted: done.length,
+    nextAssignments,
   };
 }
 
@@ -278,6 +294,7 @@ function shapeCourse(c, baseUrl, completion) {
     completionPct,
     assignmentsTotal: total,
     assignmentsSubmitted: doneCount,
+    nextAssignments: completion?.nextAssignments || [],
     // Module-requirement numbers kept for reference only — see
     // assignmentCompletion() for why they are not the headline.
     requirementCount: Number(prog?.requirement_count) || 0,

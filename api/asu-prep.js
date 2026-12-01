@@ -201,7 +201,7 @@ function isDoneSubmission(s) {
 // requirements met shows "100%"). Confirmed against Jackson's real
 // courses 2026-08-26; requirement numbers are still passed through
 // for reference.
-async function assignmentCompletion(courseId) {
+async function assignmentCompletion(courseId, includeAll = false) {
   const [assignments, submissions] = await Promise.all([
     canvasGetPaged(`/api/v1/courses/${courseId}/assignments?per_page=100`),
     canvasGetPaged(
@@ -230,10 +230,30 @@ async function assignmentCompletion(courseId) {
       url: a.html_url || null,
     }));
 
+  // Full roster, only when asked for (?full=1). The default payload
+  // stays small because the dashboard renders three "next up" chips;
+  // the complete list is for answering "what is actually left this
+  // semester", which three names cannot.
+  const roster = includeAll
+    ? published
+        .slice()
+        .sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9))
+        .map((a) => ({
+          id: a.id,
+          name: a.name || `Assignment ${a.id}`,
+          position: a.position ?? null,
+          done: doneIds.has(a.id),
+          dueAt: a.due_at || null,
+          pointsPossible: a.points_possible ?? null,
+          url: a.html_url || null,
+        }))
+    : undefined;
+
   return {
     assignmentsTotal: published.length,
     assignmentsSubmitted: done.length,
     nextAssignments,
+    ...(roster ? { assignments: roster } : {}),
   };
 }
 
@@ -295,6 +315,7 @@ function shapeCourse(c, baseUrl, completion) {
     assignmentsTotal: total,
     assignmentsSubmitted: doneCount,
     nextAssignments: completion?.nextAssignments || [],
+    ...(completion?.assignments ? { assignments: completion.assignments } : {}),
     // Module-requirement numbers kept for reference only — see
     // assignmentCompletion() for why they are not the headline.
     requirementCount: Number(prog?.requirement_count) || 0,
@@ -310,7 +331,7 @@ function shapeCourse(c, baseUrl, completion) {
   };
 }
 
-async function progressView() {
+async function progressView(opts = {}) {
   const baseUrl = process.env.CANVAS_BASE_URL || "";
   const courses = await canvasGet(
     "/api/v1/courses?enrollment_state=active&enrollment_type=student" +
@@ -326,7 +347,7 @@ async function progressView() {
   // A failure in one course shouldn't blank the whole panel.
   const completions = await Promise.all(
     active.map((c) =>
-      assignmentCompletion(c.id).catch((err) => {
+      assignmentCompletion(c.id, opts.full === true).catch((err) => {
         console.error(`[asu-prep/progress] course ${c.id}:`, err.message);
         return null;
       })
@@ -355,18 +376,22 @@ export default async function handler(req, res) {
 
   const studentId = req.query.student || null;
   const view = VIEWS[req.query.view] ? req.query.view : "snapshot";
+  // ?full=1 adds the complete per-course assignment roster. Cached
+  // under its own key — the two shapes must never serve each other.
+  const full = view === "progress" && /^(1|true|yes)$/i.test(String(req.query.full || ""));
+  const cacheKey = full ? `${view}:full` : view;
 
-  const fresh = cacheGet(view);
+  const fresh = cacheGet(cacheKey);
   if (fresh) {
     return res.status(200).json({ ...fresh, studentId, _cached: true });
   }
 
   try {
-    const payload = await VIEWS[view].fn();
-    cacheSet(view, payload, VIEWS[view].ttl);
+    const payload = await VIEWS[view].fn({ full });
+    cacheSet(cacheKey, payload, VIEWS[view].ttl);
     return res.status(200).json({ ...payload, studentId });
   } catch (err) {
-    const stale = cacheStale(view);
+    const stale = cacheStale(cacheKey);
     if (stale) {
       return res.status(200).json({ ...stale, studentId, _stale: true });
     }
